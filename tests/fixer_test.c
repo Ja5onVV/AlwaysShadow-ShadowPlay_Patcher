@@ -45,6 +45,10 @@ static struct
     PatcherPolicy lastPolicy;
     unsigned overlayCalls;
     OverlayRepairResult overlayResult;
+    OverlayState overlayState;
+    unsigned overlayEnableCalls;
+    OverlayEnableResult overlayEnableResult;
+    BOOL overlayEnableChangesState;
     BOOL disconnectDuringOverlay;
     BOOL disableDuringOverlay;
     BOOL healthFailure;
@@ -85,6 +89,24 @@ OverlayRepairResult RepairNvidiaOverlay(OverlayRepairAllowedFn allowed, HRESULT 
     if (env.disconnectDuringOverlay) env.desktopAvailable = FALSE;
     if (env.disableDuringOverlay) glbl.isDisabled = TRUE;
     return env.overlayResult;
+}
+
+OverlayState QueryNvidiaOverlayState(void)
+{
+    return env.overlayState;
+}
+
+OverlayEnableResult EnableNvidiaOverlay(OverlayRepairAllowedFn allowed, HRESULT *error)
+{
+    *error = S_OK;
+    if (!allowed()) return OVERLAY_ENABLE_CANCELLED;
+    assert(env.lastPolicy == PATCH_WAITING_FOR_DESKTOP);
+    ++env.overlayEnableCalls;
+    if (env.overlayEnableResult == OVERLAY_ENABLE_OK && env.overlayEnableChangesState)
+        env.overlayState = OVERLAY_STATE_ENABLED;
+    if (env.overlayEnableResult == OVERLAY_ENABLE_FAILED || env.overlayEnableResult == OVERLAY_ENABLE_UNAVAILABLE)
+        *error = E_FAIL;
+    return env.overlayEnableResult;
 }
 
 static LSTATUS WINAPI FakeRegGetValueW(HKEY key, LPCWSTR subkey, LPCWSTR value, DWORD flags,
@@ -309,9 +331,16 @@ static void ResetEnvironment(void)
     memset(&env, 0, sizeof(env));
     glbl.isDisabled = glbl.sessionChanged = glbl.isStopping = FALSE;
     glbl.rdpOverlayRecoveryEnabled = glbl.rdpRecoveryRequested = glbl.issueWarning = FALSE;
+    glbl.overlayAlert = FALSE;
+    glbl.notifyWindow = NULL;
     cb.overlayRepairPending = FALSE;
     cb.repairFromHealth = FALSE;
+    cb.overlayEnableAttempted = FALSE;
+    cb.overlayAlert = FALSE;
     ZeroMemory(&cb.replayHealth, sizeof(cb.replayHealth));
+    env.overlayState = OVERLAY_STATE_ENABLED;
+    env.overlayEnableResult = OVERLAY_ENABLE_OK;
+    env.overlayEnableChangesState = TRUE;
     env.desktopAvailable = TRUE;
     env.physicalConfirmed = TRUE;
     cb.isExclusiveExists = FALSE;
@@ -682,6 +711,95 @@ static void TestReplayHealthRepair(void)
     assert(env.overlayCalls == 1 && env.healthRepairs == 1);
 }
 
+static void TestAutoEnableOverlayAndAlert(void)
+{
+    // 1. Overlay is OFF -> auto-enable succeeds -> settles -> enables Instant Replay.
+    ResetEnvironment();
+    ReplayRecovery recovery = {0};
+    env.overlayState = OVERLAY_STATE_DISABLED;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayEnableCalls == 0 && env.inputCalls == 0 && !glbl.overlayAlert);
+    env.now += REPLAY_SETTLE_MS;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayEnableCalls == 1 && env.inputCalls == 0 && !glbl.overlayAlert);
+    assert(env.overlayState == OVERLAY_STATE_ENABLED);
+    // Settling after overlay enable before sending the Instant Replay shortcut.
+    env.now += 2000;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.inputCalls == 0);
+    env.now += REPLAY_SETTLE_MS;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.inputCalls == 1 && env.replay == 1 && !glbl.overlayAlert);
+
+    // 2. Auto-enable fails -> alert tray flag set, no shortcut spam, no retry loop.
+    ResetEnvironment();
+    ZeroMemory(&recovery, sizeof(recovery));
+    env.overlayState = OVERLAY_STATE_DISABLED;
+    env.overlayEnableResult = OVERLAY_ENABLE_FAILED;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    env.now += REPLAY_SETTLE_MS;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayEnableCalls == 1 && env.inputCalls == 0 && glbl.overlayAlert);
+    assert(env.lastPolicy == PATCH_WAITING_FOR_DESKTOP);
+    for (unsigned i = 0; i < 20; ++i)
+    {
+        env.now += 2000;
+        PollReplayRecovery(&recovery, FALSE, FALSE);
+    }
+    assert(env.overlayEnableCalls == 1 && env.inputCalls == 0 && glbl.overlayAlert);
+
+    // 3. Reload settings retries enabling once.
+    PollReplayRecovery(&recovery, TRUE, FALSE);
+    assert(env.overlayEnableCalls == 2 && env.inputCalls == 0 && glbl.overlayAlert);
+
+    // 4. User manually turns overlay ON -> alert clears automatically and replay resumes.
+    env.overlayState = OVERLAY_STATE_ENABLED;
+    env.now += 2000;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(!glbl.overlayAlert && env.inputCalls == 1 && env.replay == 1);
+
+    // 5. Enable reports OK, but overlay remains disabled after settle -> alert without retry loop.
+    ResetEnvironment();
+    ZeroMemory(&recovery, sizeof(recovery));
+    env.overlayState = OVERLAY_STATE_DISABLED;
+    env.overlayEnableResult = OVERLAY_ENABLE_OK;
+    env.overlayEnableChangesState = FALSE;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    env.now += REPLAY_SETTLE_MS;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayEnableCalls == 1 && !glbl.overlayAlert && env.inputCalls == 0);
+    env.now += 2000;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    env.now += REPLAY_SETTLE_MS;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayEnableCalls == 1 && glbl.overlayAlert && env.inputCalls == 0);
+
+    // 6. Pausing AlwaysShadow clears alert and suppresses overlay enable.
+    glbl.isDisabled = TRUE;
+    env.now += 2000;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(!glbl.overlayAlert && env.overlayEnableCalls == 1 && env.inputCalls == 0);
+
+    // 7. Exclusive mode without an exclusive game running does not force overlay ON or alert.
+    ResetEnvironment();
+    ZeroMemory(&recovery, sizeof(recovery));
+    env.overlayState = OVERLAY_STATE_DISABLED;
+    cb.isExclusiveExists = TRUE;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    env.now += REPLAY_SETTLE_MS;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayEnableCalls == 0 && !glbl.overlayAlert && env.inputCalls == 0);
+
+    // 8. Unknown overlay registry state keeps legacy recovery working.
+    ResetEnvironment();
+    ZeroMemory(&recovery, sizeof(recovery));
+    env.overlayState = OVERLAY_STATE_UNKNOWN;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    env.now += REPLAY_SETTLE_MS;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayEnableCalls == 0 && !glbl.overlayAlert && env.inputCalls == 1 && env.replay == 1);
+}
+
 int main(void)
 {
     assert(curl_global_init(CURL_GLOBAL_ALL) == CURLE_OK);
@@ -800,6 +918,7 @@ int main(void)
     TestOverlayRepairPolicyAndCancellation();
     TestOverlayRepairFailuresAndStartup();
     TestReplayHealthRepair();
+    TestAutoEnableOverlayAndAlert();
     TestWhitelistQueries();
     ReleaseResources(FALSE);
     fclose(glbl.logfile);

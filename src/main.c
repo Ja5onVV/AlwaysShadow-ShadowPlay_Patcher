@@ -83,6 +83,7 @@ typedef struct
     HINSTANCE instanceHandle;
     HWND mainWindowHandle;
     HICON programIcon;
+    HICON warningIcon;
     HANDLE eventHandle;
     pthread_t fixerThread;
     UINT currentTimerDuration;
@@ -107,6 +108,7 @@ static LRESULT ProcessMainWindowCommand(HWND windowHandle, WPARAM wparam, LPARAM
 static UINT GetMilliseconds(int id);
 static SYSTEMTIME AddMillisecondsToTime(const SYSTEMTIME *sysTime, UINT millis);
 static void AddNotificationIcon(BOOL taskbarRecreated);
+static void SyncNotificationIcon(void);
 static void ShowContextMenu(HWND hwnd, POINT pt);
 static char IsStartupRegistered();
 static void SetStartupRegistry(char registered);
@@ -361,6 +363,8 @@ char *GetLastErrorStaticStr()
 static void InitializeWindows(HINSTANCE instanceHandle)
 {
     cb.programIcon = LoadIcon(instanceHandle, MAKEINTRESOURCE(PROGRAM_ICON_ID));
+    cb.warningIcon = LoadIcon(instanceHandle, MAKEINTRESOURCE(WARNING_ICON_ID));
+    if (!cb.warningIcon) cb.warningIcon = cb.programIcon;
     RegisterMainWindowClass(instanceHandle);
     cb.mainWindowHandle = cb.preview
         ? CreateWindow(WC_MAINWINDOW, UiText(L"AlwaysShadow - Interface preview", L"AlwaysShadow - 界面预览"),
@@ -437,6 +441,9 @@ static LRESULT CALLBACK MainWindowProcedure(HWND windowHandle, UINT msg, WPARAM 
             TRAY_ICON_UUID, TRAY_ICON_CALLBACK, cb.preview
                 ? UiText(L"AlwaysShadow - English preview", L"AlwaysShadow - 中文预览")
                 : UiText(L"AlwaysShadow - Instant Replay recovery", L"AlwaysShadow - 即时回放自动恢复"));
+        pthread_mutex_lock(&glbl.lock);
+        glbl.notifyWindow = windowHandle;
+        pthread_mutex_unlock(&glbl.lock);
         if (cb.preview) {
             HWND controls[4];
             controls[0] = CreateWindowW(L"STATIC", UiText(
@@ -502,6 +509,10 @@ static LRESULT CALLBACK MainWindowProcedure(HWND windowHandle, UINT msg, WPARAM 
         return 0;
     case WM_SETTINGCHANGE:
         UiInitialize(NULL);
+        SyncNotificationIcon();
+        return 0;
+    case TRAY_ICON_SYNC:
+        SyncNotificationIcon();
         return 0;
     case WM_COMMAND:
         return ProcessMainWindowCommand(windowHandle, wparam, lparam);
@@ -516,6 +527,7 @@ static LRESULT CALLBACK MainWindowProcedure(HWND windowHandle, UINT msg, WPARAM 
     }
     case WM_TIMER:
         if (wparam == CHECK_ALIVE_TIMER_ID) {
+            SyncNotificationIcon();
             if (!cb.trayIcon.ready) AddNotificationIcon(FALSE);
             pthread_mutex_lock(&glbl.lock);
             const BOOL died = glbl.fixerDied;
@@ -549,6 +561,7 @@ static LRESULT CALLBACK MainWindowProcedure(HWND windowHandle, UINT msg, WPARAM 
     case WM_CLOSE:
         TrayIconRemove(&cb.trayIcon);
         pthread_mutex_lock(&glbl.lock);
+        glbl.notifyWindow = NULL;
         glbl.isStopping = TRUE;
         pthread_mutex_unlock(&glbl.lock);
         SetEvent(glbl.wakeEvent);
@@ -764,6 +777,28 @@ static SYSTEMTIME AddMillisecondsToTime(const SYSTEMTIME *sysTime, UINT millis)
     memcpy(&fileTime, &largeInt, sizeof(fileTime));
     FileTimeToSystemTime(&fileTime, &result);
     return result;
+}
+
+static const wchar_t *NotificationTooltip(BOOL alert)
+{
+    if (cb.preview)
+        return UiText(L"AlwaysShadow - English preview", L"AlwaysShadow - 中文预览");
+    if (alert)
+        return UiText(
+            L"AlwaysShadow - NVIDIA overlay is off (auto-enable failed)",
+            L"AlwaysShadow - NVIDIA 信息浮窗未开启（自动开启失败）");
+    return UiText(
+        L"AlwaysShadow - Instant Replay recovery",
+        L"AlwaysShadow - 即时回放自动恢复");
+}
+
+static void SyncNotificationIcon(void)
+{
+    if (!cb.trayIcon.data.hWnd) return;
+    pthread_mutex_lock(&glbl.lock);
+    const BOOL alert = !cb.preview && glbl.overlayAlert != FALSE;
+    pthread_mutex_unlock(&glbl.lock);
+    TrayIconUpdate(&cb.trayIcon, alert ? cb.warningIcon : cb.programIcon, NotificationTooltip(alert));
 }
 
 static void AddNotificationIcon(BOOL taskbarRecreated)

@@ -256,7 +256,7 @@ $(BIN)/%.o: $(SRC)/%.cpp $(FLAGFILE) | $(BIN)
 
 # Compile .rc files.
 # For .c files we are able to autogenerate dependency files, but for .rc files we can't so we'll just make it depend on all headers.
-$(BIN)/%.o: */%.rc $(INCL)/*.h $(RESRC)/*.manifest | $(BIN)
+$(BIN)/%.o: */%.rc $(INCL)/*.h $(RESRC)/*.manifest $(RESRC)/*.ico | $(BIN)
 	windres -Iinclude -Iresources -o $@ $<
 
 # Need that bin folder.

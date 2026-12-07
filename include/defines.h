@@ -88,6 +88,8 @@ typedef struct
     char patchingEnabled;
     char rdpOverlayRecoveryEnabled;
     char rdpRecoveryRequested;
+    char overlayAlert;
+    HWND notifyWindow;
     HANDLE wakeEvent;
     TCHAR errorMsg[MSG_LEN];
     TCHAR warningMsg[MSG_LEN];

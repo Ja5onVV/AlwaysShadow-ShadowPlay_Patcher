@@ -7,6 +7,7 @@
 // Nothing special about 101 except that Microsoft uses it in their example so why not.
 #define ACCELERATOR_TABLE_ID        101
 #define PROGRAM_ICON_ID             102
+#define WARNING_ICON_ID             114
 #define ENABLED_CONTEXT_MENU_ID     103
 #define DISABLED_CONTEXT_MENU_ID    104
 #define TIME_PICKER_ID              105
@@ -43,5 +44,6 @@
 #define PROGRAM_ELEVATE             0x8016
 #define PROGRAM_PREVIEW_MENU        0x8017
 #define PROGRAM_RDP_REPLAY_FIX      0x8018
+#define TRAY_ICON_SYNC              0x8019
 
 #endif

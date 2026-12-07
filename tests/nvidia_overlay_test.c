@@ -21,10 +21,11 @@ static HRESULT WINAPI FakeSHGetKnownFolderPath(REFKNOWNFOLDERID, DWORD, HANDLE, 
 
 static struct
 {
-    DWORD preference, status, runtimeEnabled, userEnabled;
-    LSTATUS preferenceError, installError;
+    DWORD preference, runtimeFlag, status, runtimeEnabled, userEnabled;
+    LSTATUS preferenceError, runtimeFlagError, installError;
     BOOL shortPreference, missingLibrary, missingExport, malformedInterface;
     BOOL allowed, cancelAfterStatus, disableAfterStatus, cancelDuringDisable;
+    BOOL enableLeavesUserOff;
     HRESULT createError, queryError, disableError;
     unsigned enableFailures;
     unsigned loads, frees, creates, releases, queries, disables, enables, permissionChecks;
@@ -40,11 +41,17 @@ static LSTATUS WINAPI FakeRegGetValueW(HKEY key, LPCWSTR subkey, LPCWSTR value, 
     if (key == HKEY_CURRENT_USER)
     {
         assert(wcscmp(subkey, L"SOFTWARE\\NVIDIA Corporation\\Global\\ShadowPlay\\NVSPCAPS") == 0);
-        assert(wcscmp(value, L"IsShadowPlayEnabledUser") == 0);
         assert(flags == RRF_RT_DWORD && *size == sizeof(DWORD)); // DWORD or four-byte binary.
-        *(DWORD *)data = env.preference;
-        *size = env.shortPreference ? 1 : sizeof(DWORD);
-        return env.preferenceError;
+        if (wcscmp(value, L"IsShadowPlayEnabledUser") == 0)
+        {
+            *(DWORD *)data = env.preference;
+            *size = env.shortPreference ? 1 : sizeof(DWORD);
+            return env.preferenceError;
+        }
+        assert(wcscmp(value, L"IsShadowPlayEnabled") == 0);
+        *(DWORD *)data = env.runtimeFlag;
+        *size = sizeof(DWORD);
+        return env.runtimeFlagError;
     }
     assert(key == HKEY_LOCAL_MACHINE);
     assert(wcscmp(subkey, L"SOFTWARE\\NVIDIA Corporation\\Global\\NvApp") == 0);
@@ -115,11 +122,17 @@ static HRESULT WINAPI FakeDisable(NvspApi *api, NvspToggle *args)
 
 static HRESULT WINAPI FakeEnable(NvspApi *api, NvspToggle *args)
 {
-    assert(api && env.disables == 1);
+    assert(api);
     ExpectToggle(args);
     ++env.enables;
     if (env.enables <= env.enableFailures) return E_FAIL;
-    env.preference = 1;
+    if (!env.enableLeavesUserOff)
+    {
+        env.preference = 1;
+        env.userEnabled = 1;
+        env.runtimeEnabled = 1;
+        env.status = NVSP_STATE_RUNNING;
+    }
     return S_OK;
 }
 
@@ -162,11 +175,23 @@ static void Reset(void)
 {
     memset(&env, 0, sizeof(env));
     env.preference = 1;
+    env.runtimeFlag = 1;
     env.runtimeEnabled = env.userEnabled = 1;
     env.status = NVSP_STATE_RUNNING;
     env.allowed = TRUE;
     env.installPath = L"C:\\Custom NVIDIA\\CEF\\NVIDIA App.exe";
     vtable.enable = FakeEnable;
+}
+
+static OverlayEnableResult Enable(HRESULT expectedError)
+{
+    HRESULT error = E_UNEXPECTED;
+    const OverlayEnableResult result = EnableNvidiaOverlay(Allowed, &error);
+    assert(error == expectedError);
+    assert(env.disables == 0 && env.enables <= 2);
+    assert(env.frees == env.loads - (env.missingLibrary ? 1u : 0u));
+    assert(env.releases == env.creates - (FAILED(env.createError) ? 1u : 0u));
+    return result;
 }
 
 static OverlayRepairResult Repair(HRESULT expectedError)
@@ -277,6 +302,67 @@ int main(void)
     Reset();
     env.installPath = L"\\\\server\\NVIDIA\\CEF\\NVIDIA App.exe";
     assert(Repair(HRESULT_FROM_WIN32(ERROR_BAD_PATHNAME)) == OVERLAY_REPAIR_UNAVAILABLE && env.loads == 0);
+
+    // QueryNvidiaOverlayState: three-state registry check.
+    Reset();
+    assert(QueryNvidiaOverlayState() == OVERLAY_STATE_ENABLED);
+    env.preference = 0;
+    assert(QueryNvidiaOverlayState() == OVERLAY_STATE_DISABLED);
+    env.preference = 1;
+    env.runtimeFlag = 0;
+    assert(QueryNvidiaOverlayState() == OVERLAY_STATE_DISABLED);
+    env.runtimeFlagError = ERROR_FILE_NOT_FOUND;
+    assert(QueryNvidiaOverlayState() == OVERLAY_STATE_ENABLED);
+    env.preferenceError = ERROR_FILE_NOT_FOUND;
+    assert(QueryNvidiaOverlayState() == OVERLAY_STATE_UNKNOWN);
+
+    // EnableNvidiaOverlay: already running, disabled -> enabled, retries and failures.
+    Reset();
+    assert(Enable(S_OK) == OVERLAY_ENABLE_OK && env.enables == 0 && env.queries == 1);
+
+    Reset();
+    env.preference = env.userEnabled = env.runtimeEnabled = 0;
+    env.status = NVSP_STATE_DISABLED;
+    assert(Enable(S_OK) == OVERLAY_ENABLE_OK && env.enables == 1 && env.queries == 2 && env.preference == 1);
+
+    Reset();
+    env.preference = env.userEnabled = env.runtimeEnabled = 0;
+    env.status = NVSP_STATE_DISABLED;
+    env.enableFailures = 1;
+    assert(Enable(S_OK) == OVERLAY_ENABLE_OK && env.enables == 2 && env.preference == 1);
+
+    Reset();
+    env.preference = env.userEnabled = env.runtimeEnabled = 0;
+    env.status = NVSP_STATE_DISABLED;
+    env.enableFailures = 2;
+    assert(Enable(E_FAIL) == OVERLAY_ENABLE_FAILED && env.enables == 2);
+
+    Reset();
+    env.preference = env.userEnabled = env.runtimeEnabled = 0;
+    env.status = NVSP_STATE_DISABLED;
+    env.enableLeavesUserOff = TRUE;
+    assert(Enable(E_FAIL) == OVERLAY_ENABLE_FAILED && env.enables == 1 && env.queries == 2);
+
+    Reset();
+    env.preference = env.userEnabled = env.runtimeEnabled = 0;
+    env.status = NVSP_STATE_DISABLED;
+    env.allowed = FALSE;
+    assert(Enable(S_OK) == OVERLAY_ENABLE_CANCELLED && env.loads == 0);
+
+    Reset();
+    env.preference = env.userEnabled = env.runtimeEnabled = 0;
+    env.status = NVSP_STATE_DISABLED;
+    env.cancelAfterStatus = TRUE;
+    assert(Enable(S_OK) == OVERLAY_ENABLE_CANCELLED && env.enables == 0);
+
+    Reset();
+    env.missingLibrary = TRUE;
+    assert(Enable(HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)) == OVERLAY_ENABLE_UNAVAILABLE);
+
+    Reset();
+    env.preference = env.userEnabled = env.runtimeEnabled = 0;
+    env.status = 99;
+    assert(Enable(HRESULT_FROM_WIN32(ERROR_NOT_READY)) == OVERLAY_ENABLE_UNAVAILABLE && env.enables == 0);
 
     puts("NVIDIA overlay API tests passed (all native operations simulated).");
     return 0;

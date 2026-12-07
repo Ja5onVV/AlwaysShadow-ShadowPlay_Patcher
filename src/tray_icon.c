@@ -37,6 +37,19 @@ BOOL TrayIconEnsure(TrayIcon *tray, BOOL taskbarRecreated)
     return TRUE;
 }
 
+BOOL TrayIconUpdate(TrayIcon *tray, HICON icon, const wchar_t *tooltip)
+{
+    if (!tray->data.hWnd) return FALSE;
+    const wchar_t *nextTip = tooltip ? tooltip : L"";
+    if (tray->data.hIcon == icon && wcscmp(tray->data.szTip, nextTip) == 0)
+        return TRUE;
+
+    tray->data.hIcon = icon;
+    wcscpy_s(tray->data.szTip, _countof(tray->data.szTip), nextTip);
+    if (!tray->ready) return TRUE;
+    return Shell_NotifyIconW(NIM_MODIFY, &tray->data);
+}
+
 void TrayIconRemove(TrayIcon *tray)
 {
     if (tray->data.hWnd) Shell_NotifyIconW(NIM_DELETE, &tray->data);

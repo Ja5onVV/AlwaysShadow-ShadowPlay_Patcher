@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "defines.h"
+#include "Resource.h"
 #include "recovery.h"
 #include "session.h"
 #include "physical_input.h"
@@ -69,6 +70,8 @@ typedef struct
     IWbemServices *wbemServices;
     BOOL overlayRepairPending;
     BOOL repairFromHealth;
+    BOOL overlayEnableAttempted;
+    BOOL overlayAlert;
     ReplayHealth replayHealth;
 } FixerCb;
 
@@ -80,6 +83,8 @@ static void ReloadReplayControls();
 static ReplayState GetInstantReplayState();
 static BOOL IsPhysicalDesktopAvailable(void);
 static BOOL CanRepairNvidiaOverlay(void);
+static BOOL CanEnableNvidiaOverlay(void);
+static void SetOverlayAlert(BOOL alert);
 static void PollReplayRecovery(ReplayRecovery *recovery, BOOL refresh, BOOL sessionChanged);
 
 static INPUT *FetchToggleShortcut(size_t *ninputs);
@@ -175,6 +180,32 @@ static BOOL CanRepairNvidiaOverlay(void)
         GetInstantReplayState() == REPLAY_ON, GetTickCount64());
 }
 
+static BOOL CanEnableNvidiaOverlay(void)
+{
+    pthread_mutex_lock(&glbl.lock);
+    BOOL allowed = !glbl.isDisabled && !glbl.sessionChanged && !glbl.isStopping;
+    pthread_mutex_unlock(&glbl.lock);
+    if (!allowed || !IsPhysicalDesktopAvailable()) return FALSE;
+
+    char whitelisted = FALSE, exclusive = FALSE;
+    PollRunningProcesses(cb.whitelist, cb.nwhitelist, &whitelisted, &exclusive);
+    pthread_mutex_lock(&glbl.lock);
+    allowed = !glbl.isDisabled && !glbl.sessionChanged && !glbl.isStopping;
+    pthread_mutex_unlock(&glbl.lock);
+    return allowed && !whitelisted && (!cb.isExclusiveExists || exclusive) && IsPhysicalDesktopAvailable();
+}
+
+static void SetOverlayAlert(BOOL alert)
+{
+    if (cb.overlayAlert == alert) return;
+    cb.overlayAlert = alert;
+    pthread_mutex_lock(&glbl.lock);
+    glbl.overlayAlert = alert != FALSE;
+    HWND window = glbl.notifyWindow;
+    pthread_mutex_unlock(&glbl.lock);
+    if (window) PostMessageW(window, TRAY_ICON_SYNC, 0, 0);
+}
+
 // One worker iteration, also exercised with fake Win32/NVIDIA boundaries in tests.
 static void PollReplayRecovery(ReplayRecovery *recovery, BOOL refresh, BOOL sessionChanged)
 {
@@ -192,11 +223,13 @@ static void PollReplayRecovery(ReplayRecovery *recovery, BOOL refresh, BOOL sess
     if (refresh)
     {
         LOG("Received refresh signal. Refreshing.");
+        cb.overlayEnableAttempted = FALSE;
         ReleaseResources(FALSE);
         LoadResources(FALSE);
     }
 
     const BOOL desktopAvailable = IsPhysicalDesktopAvailable();
+    if (!desktopAvailable) cb.overlayEnableAttempted = FALSE;
     if (desktopAvailable != recovery->desktopAvailable)
         LOG("Physical desktop %s.", desktopAvailable ? "confirmed; waiting for NVIDIA to settle" :
             "unavailable; waiting for local hardware input, with replay commands paused");
@@ -260,6 +293,8 @@ static void PollReplayRecovery(ReplayRecovery *recovery, BOOL refresh, BOOL sess
             UpdateRecovery(recovery, GetTickCount64(), false, false);
             if (result == OVERLAY_REPAIR_RESTORE_FAILED)
             {
+                cb.overlayEnableAttempted = TRUE;
+                SetOverlayAlert(TRUE);
                 PhysicalInputRequireConfirmation();
                 WARN(NULL, UiText(
                     L"NVIDIA overlay could not be re-enabled after replay repair.\nPlease turn NVIDIA overlay on in NVIDIA App, then use the physical keyboard or mouse to resume recovery.",
@@ -267,6 +302,66 @@ static void PollReplayRecovery(ReplayRecovery *recovery, BOOL refresh, BOOL sess
             }
         }
         return;
+    }
+
+    if (isDisabled)
+    {
+        cb.overlayEnableAttempted = FALSE;
+        SetOverlayAlert(FALSE);
+    }
+
+    if (!isDisabled && !isWhitelistedRunning && action != RECOVERY_WAIT && !policyChanged)
+    {
+        const OverlayState overlayState = QueryNvidiaOverlayState();
+        if (overlayState == OVERLAY_STATE_ENABLED)
+        {
+            cb.overlayEnableAttempted = FALSE;
+            SetOverlayAlert(FALSE);
+        }
+        else if (overlayState == OVERLAY_STATE_DISABLED)
+        {
+            const BOOL wantCapture = !cb.isExclusiveExists || isExclusiveRunning;
+            if (!wantCapture)
+            {
+                SetOverlayAlert(FALSE);
+            }
+            else if (repairDesktopReady)
+            {
+                PatcherTick(patchingEnabled, PATCH_WAITING_FOR_DESKTOP, refresh);
+                recovery->trackingStableReplay = false;
+                if (!cb.overlayEnableAttempted)
+                {
+                    HRESULT error = S_OK;
+                    const OverlayEnableResult result = EnableNvidiaOverlay(CanEnableNvidiaOverlay, &error);
+                    if (result == OVERLAY_ENABLE_CANCELLED) return;
+                    cb.overlayEnableAttempted = TRUE;
+                    if (result == OVERLAY_ENABLE_OK)
+                    {
+                        LOG("NVIDIA overlay was disabled and has been enabled automatically. Waiting for NVIDIA to settle before resuming Instant Replay.");
+                        SetOverlayAlert(FALSE);
+                        UpdateRecovery(recovery, GetTickCount64(), false, false);
+                    }
+                    else
+                    {
+                        LOG_WARN("Failed to enable NVIDIA overlay automatically (result %d, HRESULT %#lx). Pausing Instant Replay shortcuts until the overlay is enabled.",
+                            result, (unsigned long)error);
+                        SetOverlayAlert(TRUE);
+                    }
+                }
+                else if (!cb.overlayAlert)
+                {
+                    LOG_WARN("NVIDIA overlay is still disabled after automatic enable attempt. Pausing Instant Replay shortcuts until the overlay is enabled.");
+                    SetOverlayAlert(TRUE);
+                }
+                return;
+            }
+            else
+            {
+                PatcherTick(patchingEnabled, PATCH_WAITING_FOR_DESKTOP, refresh);
+                recovery->trackingStableReplay = false;
+                return;
+            }
+        }
     }
 
     if (isDisabled || isWhitelistedRunning)

@@ -15,6 +15,7 @@ void TrayIconInitialize(TrayIcon *tray, HWND owner, HICON icon, UINT id,
 // Call periodically until ready, and with taskbarRecreated after TaskbarCreated.
 // A failed attempt is recoverable and never waits for Explorer to start.
 BOOL TrayIconEnsure(TrayIcon *tray, BOOL taskbarRecreated);
+BOOL TrayIconUpdate(TrayIcon *tray, HICON icon, const wchar_t *tooltip);
 void TrayIconRemove(TrayIcon *tray);
 
 #endif
