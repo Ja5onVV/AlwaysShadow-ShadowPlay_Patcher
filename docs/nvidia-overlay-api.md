@@ -1,10 +1,59 @@
 # NVIDIA App overlay recovery
 
-The opt-in **Fix replay after RDP (restart overlay)** switch works around the
+The opt-in **Repair replay failures / RDP (restart overlay)** switch works around the
 capture backend retaining an unusable state after an RDP session. The Instant
 Replay ON registry flag cannot distinguish a healthy replay buffer from the
-reported zero-second buffer, so this is an event-triggered workaround rather
-than buffer-length detection.
+reported zero-second buffer. NVIDIA's UI can also display the configured replay
+length (for example 180 seconds) while its actual running status is false. Repair
+uses RDP events and fresh capture diagnostics rather than buffer-length detection.
+
+## Replay health diagnostics
+
+The failure observed with NVIDIA App 11.0.9.251 had all of these at once:
+
+- The replay ON registry flag was 1, and overlay/desktop capture were enabled.
+- `GetInstantReplayEnableStatus` returned true, but
+  `GetInstantReplayRunningStatus` returned false.
+- The replay panel logged `IR Enabled: true Running: false`.
+- Alt+F10 reached `DVRSave`, followed by
+  `Attempted to save and instant replay while instant replay was disabled`.
+
+The UI's main-menu duration is read from `replayLengthSeconds`; its Save button
+and hotkey handler require the distinct recording state. Thus the duration and
+ON flag can look correct without a working recording session. These observations
+identify the inconsistent state, not the underlying NVIDIA driver defect.
+
+`src/replay_health.c` incrementally reads the current user's
+`NVIDIA Corporation\NVIDIA Overlay\console.log` under LocalAppData. It accepts
+only timestamped messages from the known replay services, successful typed
+running-status responses, and known capture/save events. A fresh failure must
+remain unrecovered for thirty seconds while the existing worker rules allow
+recovery and `IsShadowPlayEnabledUser`, `DwmEnabledUser` and `DwmDvrEnabledV1`
+are all 1. Replay itself must still report ON. With desktop capture off, waiting
+for a supported game is normal and does not authorize a health reset.
+
+The reader handles split writes, CRLF, malformed/oversized JSON, missing files,
+truncation and file replacement. It reads at most 64 KiB of new data per poll,
+ignores messages older than sixty seconds or in the future, and starts at EOF
+after startup, suspension, rotation or an excessive backlog. An unknown interval
+clears fault evidence. Native initialization is followed by a second health and
+policy check immediately before mutation, allowing a late recording recovery to
+cancel the reset.
+
+Any non-cancelled repair consumes the incident, including missing/failed native
+APIs and RDP repairs. A new health repair requires positive recording evidence
+stable for thirty seconds and a five-minute cooldown; a stale ON flag or merely
+waiting longer does not rearm it. RDP events and explicitly re-enabling the
+option can still schedule their original single repair. The setting retains its
+old registry name for upgrade compatibility.
+
+This is passive diagnostic monitoring. Opening replay UI or trying Alt+F10
+produces useful queries/errors, and capture transitions produce events. It cannot
+detect a completely silent failure or prove that every saved video is playable.
+NVIDIA updates may change the undocumented log format; unknown entries cause no
+automatic reset. No screenshots or recorded media are read by this monitor.
+
+## RDP events
 
 The worker latches RDP connect/disconnect notifications for its own Windows
 session. A live protocol query also detects startup in RDP or missing WTS
@@ -78,8 +127,22 @@ during the off/on operation cannot guarantee restoration.
 `make test` exercises the adapter with fake registry, DLL and API boundaries,
 including version/load/query failures, disabled preferences, cancellation before
 mutation, partial disable, restore retries and cleanup. Worker integration tests
-cover stale ON state, RDP startup/return, physical input, policy deferral, late
-cancellation, post-reset settling and prevention of repeated resets.
+cover stale ON state, RDP startup/return, local save failures, physical input,
+policy deferral, late cancellation, post-reset settling and prevention of
+repeated resets. The separate replay health tests use temporary logs and fake
+preferences to cover real parsing/reading, timestamps, partial writes, rotation,
+normal game-only idle states, read failures, confirmation and cooldown.
+
+Local hardware validation on 2026-09-12 also exercised the complete health
+repair path with NVIDIA App 11.0.9.251. Alt+F10 produced the rejected-save
+diagnostic at 14:05:26. The updated worker suspended patches at 14:05:57,
+completed one native overlay cycle at 14:06:00, and resumed replay after its
+settling period. NVIDIA logged `IR Started` at 14:06:13. A subsequent Alt+F10
+at 14:07:37 produced `IR Saved` and an 82.033767-second MP4 with H.264 video
+at 2560x1440/60 fps and AAC audio. `ffprobe` read the container successfully;
+`ffmpeg -v error -xerror` decoded the entire saved video and audio without
+errors. All twelve automated test programs passed. This validates the observed
+local failure and recovery on this installation, not every driver or RDP case.
 
 For hardware validation, enable the switch, connect and disconnect RDP, then
 sign in to the same account at the PC and use its physical keyboard or mouse.

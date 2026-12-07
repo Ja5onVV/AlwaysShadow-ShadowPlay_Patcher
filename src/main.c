@@ -681,7 +681,7 @@ static LRESULT ProcessMainWindowCommand(HWND windowHandle, WPARAM wparam, LPARAM
             // Enabling also repairs an already-broken local session once.
             glbl.rdpRecoveryRequested = glbl.rdpOverlayRecoveryEnabled;
             WriteFlag(L"RdpOverlayRecovery", glbl.rdpOverlayRecoveryEnabled);
-            LOG("RDP overlay recovery %s.", glbl.rdpOverlayRecoveryEnabled ? "enabled" : "disabled");
+            LOG("Replay health / RDP overlay recovery %s.", glbl.rdpOverlayRecoveryEnabled ? "enabled" : "disabled");
             pthread_mutex_unlock(&glbl.lock);
             break;
         case PROGRAM_PATCH_STATUS: {

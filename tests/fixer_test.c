@@ -3,6 +3,7 @@
 #include "defines.h"
 #include "patcher.h"
 #include "nvidia_overlay.h"
+#include "replay_health.h"
 #include <assert.h>
 #include <stdarg.h>
 #include <errno.h>
@@ -46,7 +47,24 @@ static struct
     OverlayRepairResult overlayResult;
     BOOL disconnectDuringOverlay;
     BOOL disableDuringOverlay;
+    BOOL healthFailure;
+    BOOL recoverDuringOverlay;
+    unsigned healthRepairs;
 } env;
+
+BOOL PollReplayHealth(ReplayHealth *state, BOOL eligible, uint64_t now)
+{
+    (void)now;
+    state->reason = REPLAY_HEALTH_SAVE_REJECTED;
+    return eligible && env.healthFailure && !state->blockedUntilHealthy;
+}
+
+void ReplayHealthRepairAttempted(ReplayHealth *state, uint64_t now)
+{
+    (void)now;
+    state->blockedUntilHealthy = TRUE;
+    ++env.healthRepairs;
+}
 
 void PatcherTick(BOOL enabled, PatcherPolicy policy, BOOL reload)
 {
@@ -58,6 +76,8 @@ void PatcherTick(BOOL enabled, PatcherPolicy policy, BOOL reload)
 OverlayRepairResult RepairNvidiaOverlay(OverlayRepairAllowedFn allowed, HRESULT *error)
 {
     *error = S_OK;
+    if (!allowed()) return OVERLAY_REPAIR_CANCELLED;
+    if (env.recoverDuringOverlay) env.healthFailure = FALSE;
     if (!allowed()) return OVERLAY_REPAIR_CANCELLED;
     assert(env.lastPolicy == PATCH_WAITING_FOR_DESKTOP); // Restore patches first.
     ++env.overlayCalls;
@@ -290,6 +310,8 @@ static void ResetEnvironment(void)
     glbl.isDisabled = glbl.sessionChanged = glbl.isStopping = FALSE;
     glbl.rdpOverlayRecoveryEnabled = glbl.rdpRecoveryRequested = glbl.issueWarning = FALSE;
     cb.overlayRepairPending = FALSE;
+    cb.repairFromHealth = FALSE;
+    ZeroMemory(&cb.replayHealth, sizeof(cb.replayHealth));
     env.desktopAvailable = TRUE;
     env.physicalConfirmed = TRUE;
     cb.isExclusiveExists = FALSE;
@@ -606,6 +628,60 @@ static void TestOverlayRepairFailuresAndStartup(void)
     assert(env.overlayCalls == 0 && !cb.overlayRepairPending);
 }
 
+static void TestReplayHealthRepair(void)
+{
+    // This is a local failure with no RDP event and a stale ON registry flag.
+    ReplayRecovery recovery = StartLocalRecovery();
+    glbl.rdpOverlayRecoveryEnabled = TRUE;
+    env.healthFailure = TRUE;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayCalls == 1 && env.healthRepairs == 1 && env.replay == 0);
+    assert(env.physicalConfirmed && !recovery.awaitingEnable);
+    env.now += 2000;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    env.now += REPLAY_SETTLE_MS;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.replay == 1 && env.inputCalls == 2 && env.overlayCalls == 1);
+    env.now += REPLAY_HEALTH_COOLDOWN_MS * 2;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayCalls == 1); // Time/registry ON alone cannot rearm it.
+
+    recovery = StartLocalRecovery();
+    env.healthFailure = TRUE; // Opt-out.
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayCalls == 0);
+    glbl.rdpOverlayRecoveryEnabled = TRUE;
+    glbl.isDisabled = TRUE;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayCalls == 0);
+    glbl.isDisabled = FALSE;
+    cb.isExclusiveExists = TRUE;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayCalls == 0);
+
+    recovery = StartLocalRecovery();
+    glbl.rdpOverlayRecoveryEnabled = TRUE;
+    env.healthFailure = TRUE;
+    env.physicalConfirmed = FALSE;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayCalls == 0 && env.lastPolicy == PATCH_WAITING_FOR_DESKTOP);
+
+    recovery = StartLocalRecovery();
+    glbl.rdpOverlayRecoveryEnabled = TRUE;
+    env.healthFailure = env.recoverDuringOverlay = TRUE;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayCalls == 0 && env.healthRepairs == 0); // Late healthy response cancels reset.
+
+    recovery = StartLocalRecovery();
+    glbl.rdpOverlayRecoveryEnabled = TRUE;
+    env.healthFailure = TRUE;
+    env.overlayResult = OVERLAY_REPAIR_UNAVAILABLE;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    env.now += REPLAY_HEALTH_COOLDOWN_MS;
+    PollReplayRecovery(&recovery, FALSE, FALSE);
+    assert(env.overlayCalls == 1 && env.healthRepairs == 1);
+}
+
 int main(void)
 {
     assert(curl_global_init(CURL_GLOBAL_ALL) == CURLE_OK);
@@ -723,6 +799,7 @@ int main(void)
     TestRdpZeroSecondReplayRepair();
     TestOverlayRepairPolicyAndCancellation();
     TestOverlayRepairFailuresAndStartup();
+    TestReplayHealthRepair();
     TestWhitelistQueries();
     ReleaseResources(FALSE);
     fclose(glbl.logfile);

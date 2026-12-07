@@ -21,6 +21,7 @@
 #include "patcher.h"
 #include "protection_policy.h"
 #include "nvidia_overlay.h"
+#include "replay_health.h"
 #include "ui.h"
 #include "cJSON.h"      // For parsing the file with the port and secret for Shadowplay's local server.
 #include <tchar.h>      // For dealing with unicode and ANSI strings.
@@ -67,6 +68,8 @@ typedef struct
     IWbemLocator *wbemLocator;
     IWbemServices *wbemServices;
     BOOL overlayRepairPending;
+    BOOL repairFromHealth;
+    ReplayHealth replayHealth;
 } FixerCb;
 
 static void Panic(LPTSTR msg);
@@ -164,7 +167,12 @@ static BOOL CanRepairNvidiaOverlay(void)
     allowed = glbl.rdpOverlayRecoveryEnabled && !glbl.isDisabled &&
         !glbl.sessionChanged && !glbl.isStopping;
     pthread_mutex_unlock(&glbl.lock);
-    return allowed && !whitelisted && (!cb.isExclusiveExists || exclusive) && IsPhysicalDesktopAvailable();
+    if (!allowed || whitelisted || (cb.isExclusiveExists && !exclusive) || !IsPhysicalDesktopAvailable())
+        return FALSE;
+    // A slow native API load must not restart an overlay that has recovered in
+    // the meantime. RDP/explicit repairs retain their original event semantics.
+    return !cb.repairFromHealth || PollReplayHealth(&cb.replayHealth,
+        GetInstantReplayState() == REPLAY_ON, GetTickCount64());
 }
 
 // One worker iteration, also exercised with fake Win32/NVIDIA boundaries in tests.
@@ -213,26 +221,37 @@ static void PollReplayRecovery(ReplayRecovery *recovery, BOOL refresh, BOOL sess
     pthread_mutex_unlock(&glbl.lock);
 
     const BOOL repairDesktopReady = action != RECOVERY_WAIT && !policyChanged && IsPhysicalDesktopAvailable();
-    if (cb.overlayRepairPending && GetProtectionPolicy(isDisabled, repairDesktopReady,
-            isWhitelistedRunning, cb.isExclusiveExists, isExclusiveRunning) == PATCH_ALLOWED)
+    const BOOL repairAllowed = GetProtectionPolicy(isDisabled, repairDesktopReady,
+        isWhitelistedRunning, cb.isExclusiveExists, isExclusiveRunning) == PATCH_ALLOWED;
+    ReplayState replayState = REPLAY_UNKNOWN;
+    if (!isDisabled && !isWhitelistedRunning && action != RECOVERY_WAIT && !policyChanged)
+        replayState = GetInstantReplayState();
+    const BOOL healthRepair = PollReplayHealth(&cb.replayHealth,
+        overlayRecoveryEnabled && repairAllowed && replayState == REPLAY_ON && !recovery->awaitingDisable,
+        GetTickCount64());
+    if ((cb.overlayRepairPending || healthRepair) && repairAllowed)
     {
-        // The ON registry flag can be stale while the replay buffer is stuck at
-        // zero seconds. Perform the opted-in reset before observing that flag.
+        cb.repairFromHealth = !cb.overlayRepairPending && healthRepair;
+        const char *reason = !cb.repairFromHealth ? "RDP / explicit request" :
+            cb.replayHealth.reason == REPLAY_HEALTH_SAVE_REJECTED ? "save rejected while replay is ON" :
+            "replay is ON but not recording";
         PatcherTick(patchingEnabled, PATCH_WAITING_FOR_DESKTOP, refresh);
         HRESULT error = S_OK;
         const OverlayRepairResult result = RepairNvidiaOverlay(CanRepairNvidiaOverlay, &error);
+        cb.repairFromHealth = FALSE;
         if (result == OVERLAY_REPAIR_CANCELLED) return; // Keep pending until rules permit it.
-        cb.overlayRepairPending = FALSE; // At most one cycle per RDP return / explicit enable.
+        cb.overlayRepairPending = FALSE;
+        ReplayHealthRepairAttempted(&cb.replayHealth, GetTickCount64());
         if (result == OVERLAY_REPAIR_DISABLED)
-            LOG("RDP replay repair skipped: NVIDIA overlay is disabled; preserving the user's setting.");
+            LOG("Replay repair (%s) skipped: NVIDIA overlay is disabled; preserving the user's setting.", reason);
         else if (result == OVERLAY_REPAIR_UNAVAILABLE)
-            LOG_WARN("RDP replay repair unavailable (HRESULT %#lx). No overlay reset was performed; toggle the repair option to retry.", (unsigned long)error);
+            LOG_WARN("Replay repair (%s) unavailable (HRESULT %#lx). No overlay reset was performed; toggle the repair option to retry.", reason, (unsigned long)error);
         else
         {
             if (result == OVERLAY_REPAIR_OK)
-                LOG("RDP replay repair: NVIDIA overlay cycled off/on. Waiting for NVIDIA to settle before reloading replay controls.");
+                LOG("Replay repair (%s): NVIDIA overlay cycled off/on. Waiting for NVIDIA to settle before reloading replay controls.", reason);
             else
-                LOG_WARN("RDP replay repair failed (result %d, HRESULT %#lx); %s.", result, (unsigned long)error,
+                LOG_WARN("Replay repair (%s) failed (result %d, HRESULT %#lx); %s.", reason, result, (unsigned long)error,
                     result == OVERLAY_REPAIR_RESTORE_FAILED ? "could not restore the overlay" : "overlay re-enabled after an incomplete reset");
 
             // Forget the expected ON -> OFF transition and stale controls. The
@@ -243,19 +262,17 @@ static void PollReplayRecovery(ReplayRecovery *recovery, BOOL refresh, BOOL sess
             {
                 PhysicalInputRequireConfirmation();
                 WARN(NULL, UiText(
-                    L"NVIDIA overlay could not be re-enabled after RDP recovery.\nPlease turn NVIDIA overlay on in NVIDIA App, then use the physical keyboard or mouse to resume recovery.",
-                    L"RDP 修复后未能重新开启 NVIDIA 信息浮窗。\n请在 NVIDIA App 中手动开启信息浮窗，再操作本机键盘或鼠标以恢复即时重放。"));
+                    L"NVIDIA overlay could not be re-enabled after replay repair.\nPlease turn NVIDIA overlay on in NVIDIA App, then use the physical keyboard or mouse to resume recovery.",
+                    L"即时重放修复后未能重新开启 NVIDIA 信息浮窗。\n请在 NVIDIA App 中手动开启信息浮窗，再操作本机键盘或鼠标以恢复即时重放。"));
             }
         }
         return;
     }
 
-    ReplayState replayState = REPLAY_UNKNOWN;
     if (isDisabled || isWhitelistedRunning)
         recovery->trackingStableReplay = false;
     else if (action != RECOVERY_WAIT && !policyChanged)
     {
-        replayState = GetInstantReplayState();
         if (ObserveReplayState(recovery, GetTickCount64(), replayState))
         {
             LOG("Instant Replay stopped unexpectedly or could not start. Suspending recovery and patches until fresh input from the physical PC.");
@@ -594,8 +611,8 @@ static INPUT *FetchToggleShortcut(size_t *ninputs)
             }
 
             LOG("Adding vkey %#lx to shortcut.", vkey);
-            CreateInput(shortcut + i, *((WORD *)(&vkey)), TRUE);
-            CreateInput(shortcut + halfinputs + i, *((WORD *)(&vkey)), FALSE);
+            CreateInput(shortcut + i, (WORD)vkey, TRUE);
+            CreateInput(shortcut + halfinputs + i, (WORD)vkey, FALSE);
         }
     }
 
